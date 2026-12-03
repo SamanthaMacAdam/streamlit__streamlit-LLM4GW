@@ -1,0 +1,149 @@
+name: CLI Regression
+
+on:
+  push:
+    branches:
+      - "develop"
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+# Avoid duplicate workflows on same branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cli-regression:
+    name: Build and CLI Regression Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Read build information
+        id: build-info
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          from pathlib import Path
+
+          candidates = [
+              Path("lib/pyproject.toml"),
+              Path("pyproject.toml"),
+              Path("lib/setup.cfg"),
+              Path("lib/setup.py"),
+              Path("setup.cfg"),
+              Path("setup.py"),
+          ]
+          text = "\n".join(
+              path.read_text(errors="ignore")
+              for path in candidates
+              if path.exists()
+          )
+
+          versions = []
+          for match in re.finditer(
+              r"Programming Language :: Python :: (\d+)\.(\d+)", text
+          ):
+              versions.append((int(match.group(1)), int(match.group(2))))
+
+          if versions:
+              major, minor = max(versions)
+          else:
+              match = re.search(
+                  r"(?:python_requires|requires-python)\s*=\s*['\"]([^'\"]+)",
+                  text,
+              )
+              spec = match.group(1) if match else ""
+              upper = re.search(r"<\s*(\d+)\.(\d+)", spec)
+              if upper:
+                  major, minor = int(upper.group(1)), int(upper.group(2)) - 1
+              else:
+                  major, minor = 3, 13
+
+          print(f"python-version={major}.{minor}")
+          PY
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ steps.build-info.outputs.python-version }}
+
+      - name: Initialize virtual environment
+        shell: bash
+        run: |
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install --upgrade pip
+
+      - name: Apply project Linux system-package mirror fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          applied=false
+          for script in \
+            scripts/fix_apt_mirror.sh \
+            scripts/fix-apt-mirror.sh \
+            scripts/fix_apt_sources.sh \
+            scripts/fix-apt-sources.sh
+          do
+            if [ -f "$script" ]; then
+              bash "$script"
+              applied=true
+              break
+            fi
+          done
+
+          if [ "$applied" = false ]; then
+            sudo sed -i \
+              's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
+              /etc/apt/sources.list || true
+            sudo sed -i \
+              's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
+              /etc/apt/sources.list.d/*.sources || true
+          fi
+
+      - name: Install packaging system tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            python3-dev \
+            pkg-config \
+            libffi-dev \
+            libssl-dev
+
+      - name: Install packaging and test tooling
+        shell: bash
+        run: |
+          python -m pip install --upgrade build pytest
+
+      - name: Build package
+        working-directory: lib
+        shell: bash
+        run: |
+          python -m build
+
+      - name: Install local project in production mode
+        shell: bash
+        run: |
+          python -m pip install --upgrade ./lib/dist/*.whl
+
+      - name: Run CLI regression tests
+        shell: bash
+        env:
+          STREAMLIT_GLOBAL_SKIP_VERSION_CHECK: "true"
+        run: |
+          set -euo pipefail
+          if [ -f lib/tests/streamlit/cli_regression_test.py ]; then
+            python -m pytest lib/tests/streamlit/cli_regression_test.py
+          elif make -n cli-regression-tests >/dev/null 2>&1; then
+            make cli-regression-tests
+          else
+            python -m pytest lib/tests/streamlit -k "cli_regression"
+          fi

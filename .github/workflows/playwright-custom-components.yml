@@ -1,0 +1,146 @@
+name: Playwright E2E Tests - Custom Components
+
+on:
+  push:
+    branches:
+      - "develop"
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths-ignore:
+      # Don't run CI if changes are only in documentation/spec folders:
+      - "specs/**"
+      - "wiki/**"
+
+  # Allows workflow to be called from other workflows
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+
+# Avoid duplicate workflows on same branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-playwright-custom-component
+  cancel-in-progress: true
+
+jobs:
+  playwright-e2e-tests-custom-components:
+    name: Custom-Components Multi-Browser Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout Streamlit code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          submodules: recursive
+
+      - name: Get short commit SHA
+        id: short_sha
+        if: always()
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "$PR_HEAD_SHA" ]; then
+            TESTED_SHA="$PR_HEAD_SHA"
+          else
+            TESTED_SHA="$CURRENT_SHA"
+          fi
+          echo "short_sha=${TESTED_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Read build information
+        id: build_info
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import pathlib
+          import re
+
+          pyproject = pathlib.Path("pyproject.toml")
+          text = pyproject.read_text() if pyproject.exists() else ""
+          versions = re.findall(r"Programming Language :: Python :: (\d+\.\d+)", text)
+          if versions:
+              highest = max(
+                  versions,
+                  key=lambda version: tuple(int(part) for part in version.split(".")),
+              )
+          else:
+              highest = "3.12"
+          print(f"python_version={highest}")
+
+          node_version = "20"
+          nvmrc = pathlib.Path(".nvmrc")
+          if nvmrc.exists():
+              node_version = nvmrc.read_text().strip()
+          else:
+              package_json = pathlib.Path("frontend/package.json")
+              if package_json.exists():
+                  package_text = package_json.read_text()
+                  match = re.search(r'"node"\s*:\s*"([^"]+)"', package_text)
+                  if match:
+                      node_version = re.sub(r"[^0-9.]", "", match.group(1)) or "20"
+          print(f"node_version={node_version}")
+          PY
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ steps.build_info.outputs.python_version }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ steps.build_info.outputs.node_version }}
+
+      - name: Initialize virtual environment
+        run: |
+          python -m venv .venv
+          echo "${{ github.workspace }}/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -e ".[test]"
+
+      - name: Set up Playwright test environment
+        run: |
+          .venv/bin/python -m playwright install --with-deps chromium firefox webkit
+
+      - name: Build frontend (fast)
+        run: make frontend-fast
+
+      - name: Install custom components test dependencies
+        run: |
+          if make -n install-custom-components-test-deps >/dev/null 2>&1; then
+            make install-custom-components-test-deps
+          elif [ -f "e2e_playwright/custom_components/requirements.txt" ]; then
+            .venv/bin/python -m pip install -r "e2e_playwright/custom_components/requirements.txt"
+          elif [ -f "e2e_playwright/custom_components/pyproject.toml" ]; then
+            .venv/bin/python -m pip install -e "e2e_playwright/custom_components"
+          else
+            echo "No custom component test dependency manifest found; continuing."
+          fi
+
+      - name: Clean up old test results
+        run: |
+          rm -rf e2e_playwright/test-results test-results
+
+      - name: Run custom components tests
+        run: |
+          .venv/bin/python -m pytest e2e_playwright/custom_components \
+            --browser=chromium \
+            --browser=firefox \
+            --browser=webkit \
+            --numprocesses=auto \
+            --reruns=3 \
+            --tracing=retain-on-failure \
+            --output=e2e_playwright/test-results
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: playwright-custom-components-test-results-${{ steps.short_sha.outputs.short_sha }}
+          path: |
+            e2e_playwright/test-results
+            test-results
+          if-no-files-found: ignore
+          retention-days: 7

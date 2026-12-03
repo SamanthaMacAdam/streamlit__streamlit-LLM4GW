@@ -1,0 +1,107 @@
+name: Python Bare Execution Tests
+
+on:
+  push:
+    branches:
+      - "develop"
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+  # Allows workflow to be called from other workflows
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+
+# Avoid duplicate workflows on same branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-bare-executions
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  py-bare-executions:
+    name: Prepare the Environment and Run the Bare-Execution Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read build information
+        id: build-info
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import tomllib
+
+          candidates = [
+              pathlib.Path("pyproject.toml"),
+              pathlib.Path("lib/pyproject.toml"),
+          ]
+          versions = set()
+          for path in candidates:
+              if not path.exists():
+                  continue
+              try:
+                  data = tomllib.loads(path.read_text(encoding="utf-8"))
+              except Exception:
+                  continue
+
+              classifiers = []
+              project = data.get("project", {})
+              classifiers.extend(project.get("classifiers", []))
+              poetry = data.get("tool", {}).get("poetry", {})
+              classifiers.extend(poetry.get("classifiers", []))
+
+              for classifier in classifiers:
+                  match = re.search(r"Python :: 3\.(\d+)", classifier)
+                  if match:
+                      versions.add((3, int(match.group(1))))
+
+          if versions:
+              major, minor = max(versions)
+              version = f"{major}.{minor}"
+          else:
+              version_file = pathlib.Path(".python-version")
+              if version_file.exists():
+                  version = version_file.read_text(encoding="utf-8").strip().splitlines()[0]
+              else:
+                  version = "3.13"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"python-version={version}\n")
+              output.write("build-info-read=true\n")
+          PY
+
+      - name: Set up Python ${{ steps.build-info.outputs.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ steps.build-info.outputs.python-version }}
+
+      - name: Initialize the virtual environment
+        shell: bash
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          make python-init
+          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Run Python bare-execution tests
+        shell: bash
+        run: |
+          source .venv/bin/activate
+          make python-bare-executions

@@ -1,0 +1,282 @@
+name: Snapshot Hygiene Check
+
+on:
+  push:
+    branches:
+      - "develop"
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - "e2e_playwright/**"
+      - "scripts/snapshot_cleanup.py"
+
+  # Allows workflow to be called from other workflows
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+
+# Avoid duplicate workflows on same branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-snapshot-hygiene
+  cancel-in-progress: true
+
+env:
+  FORCE_COLOR: "1"
+
+jobs:
+  check-orphaned-snapshots:
+    name: Detect orphaned snapshots and maintain alert comment
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    env:
+      SNAPSHOT_COMMENT_MARKER: "<!-- snapshot-hygiene-check -->"
+    steps:
+      - name: Checkout Streamlit code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version-file: ".python-version"
+          check-latest: true
+          cache: "pip"
+
+      - name: Read build information
+        shell: bash
+        run: |
+          set -euo pipefail
+          if make -n build-info >/dev/null 2>&1; then
+            make build-info
+          else
+            echo "Build information:"
+            echo "  repository=${{ github.repository }}"
+            echo "  sha=${{ github.sha }}"
+            echo "  ref=${{ inputs.ref || github.ref }}"
+          fi
+
+      - name: Initialize virtual environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          if make -n python-init >/dev/null 2>&1; then
+            make python-init
+          else
+            python -m venv .venv
+            source .venv/bin/activate
+            python -m pip install --upgrade pip
+          fi
+
+      - name: Run snapshot hygiene check
+        id: snapshot-check
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          source .venv/bin/activate
+          OUTPUT="$(python scripts/snapshot_cleanup.py --ci 2>&1)"
+          EXIT_CODE=$?
+          set -e
+
+          echo "$OUTPUT"
+
+          {
+            echo "snapshot-output<<SNAPSHOT_OUTPUT_EOF"
+            echo "$OUTPUT"
+            echo "SNAPSHOT_OUTPUT_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "exit-code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "found-orphans=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found-orphans=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          exit "$EXIT_CODE"
+
+      - name: Fail snapshot hygiene check
+        if: steps.snapshot-check.outcome == 'failure' || (steps.snapshot-check.outputs.exit-code != '' && steps.snapshot-check.outputs.exit-code != '0')
+        shell: bash
+        run: |
+          echo "::error::Snapshot hygiene check failed. Orphaned snapshots may have been found, or the check script failed to run."
+          exit 1
+
+      - name: Delete previous snapshot hygiene comments
+        if: github.event_name == 'pull_request' && success()
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const marker = process.env.SNAPSHOT_COMMENT_MARKER;
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request?.number ?? context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+
+            for (const comment of comments) {
+              if (
+                comment.user?.login === 'github-actions[bot]' &&
+                comment.body?.includes(marker)
+              ) {
+                await github.rest.issues.deleteComment({
+                  owner,
+                  repo,
+                  comment_id: comment.id,
+                });
+              }
+            }
+
+      - name: Create or update snapshot hygiene alert comment
+        if: failure() && github.event_name == 'pull_request'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          SNAPSHOT_OUTPUT: ${{ steps.snapshot-check.outputs.snapshot-output }}
+          SNAPSHOT_EXIT_CODE: ${{ steps.snapshot-check.outputs.exit-code }}
+          SNAPSHOT_FOUND: ${{ steps.snapshot-check.outputs.found-orphans }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const marker = process.env.SNAPSHOT_COMMENT_MARKER;
+            const rawOutput = process.env.SNAPSHOT_OUTPUT || '';
+            const exitCode = process.env.SNAPSHOT_EXIT_CODE || 'unknown';
+            const found = process.env.SNAPSHOT_FOUND === 'true';
+
+            function extractSnapshotFiles(text) {
+              const files = new Set();
+              const snapshotPath = /(?:\.\/)?(?:e2e_playwright|tests?|snapshots?)[^\s"'`)]*?\.(?:png|jpe?g|webp|gif|svg|bmp|tiff?)/gi;
+              const imageExtension = /\.(?:png|jpe?g|webp|gif|svg|bmp|tiff?)$/i;
+
+              for (const rawLine of text.split(/\r?\n/)) {
+                const line = rawLine.trim();
+                if (!line) {
+                  continue;
+                }
+
+                const matches = line.match(snapshotPath);
+                if (matches) {
+                  for (const match of matches) {
+                    files.add(match.replace(/^\.\//, '').replace(/[,:;]+$/, ''));
+                  }
+                  continue;
+                }
+
+                for (const token of line.split(/\s+/)) {
+                  const cleaned = token.replace(/^[("'`]+|[)"'`,:;]+$/g, '');
+                  if (imageExtension.test(cleaned)) {
+                    files.add(cleaned.replace(/^\.\//, ''));
+                  }
+                }
+              }
+
+              return [...files].sort();
+            }
+
+            function groupByTest(files) {
+              const groups = new Map();
+              for (const file of files) {
+                const parts = file.split('/');
+                const testIndex = parts.findIndex((part) => part === 'e2e_playwright' || part === 'tests');
+                let group = 'Snapshots';
+                if (testIndex >= 0 && parts.length > testIndex + 1) {
+                  group = parts.slice(testIndex + 1, Math.min(testIndex + 3, parts.length - 1)).join('/') || parts[testIndex + 1];
+                } else if (parts.length > 1) {
+                  group = parts.slice(0, -1).join('/');
+                }
+
+                if (!groups.has(group)) {
+                  groups.set(group, []);
+                }
+                groups.get(group).push(file);
+              }
+              return [...groups.entries()].sort(([a], [b]) => a.localeCompare(b));
+            }
+
+            const files = extractSnapshotFiles(rawOutput);
+            const groups = groupByTest(files);
+            const summaryRows = groups.length
+              ? groups
+                  .map(([group, groupFiles]) => {
+                    const renderedFiles = groupFiles.map((file) => `\`${file}\``).join('<br>');
+                    return `| \`${group}\` | ${renderedFiles} |`;
+                  })
+                  .join('\n')
+              : '| _No grouped snapshot files parsed_ | _See the workflow logs for the raw check output._ |';
+
+            const copyableList = files.length
+              ? files.join('\n')
+              : 'No snapshot file paths were parsed from the check output.';
+
+            const statusLine = found
+              ? 'The check script reported orphaned snapshots.'
+              : 'The check did not complete successfully, a setup step failed, or comment maintenance failed.';
+
+            const body = `${marker}
+## Snapshot hygiene check failed
+
+${statusLine}
+
+- Detection exit code: ${exitCode}
+- Orphaned snapshots recorded: ${found ? 'yes' : 'no/unknown'}
+
+### Summary by test
+| Test / area | Snapshot files |
+| --- | --- |
+${summaryRows}
+
+### Snapshot files (copyable)
+\`\`\`text
+${copyableList}
+\`\`\`
+
+### Suggested cleanup
+1. Run the snapshot check locally: \`python scripts/snapshot_cleanup.py --ci\`.
+2. Review each listed snapshot and confirm it is no longer referenced by the Playwright tests.
+3. Remove confirmed orphans locally, then commit the cleanup.
+4. If a snapshot is intentionally retained, add a false-positive exclusion in the snapshot hygiene configuration.
+5. Re-run this workflow to verify the check passes.
+`;
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request?.number ?? context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+
+            const existing = comments.find(
+              (comment) =>
+                comment.user?.login === 'github-actions[bot]' &&
+                comment.body?.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
