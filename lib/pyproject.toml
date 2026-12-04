@@ -135,7 +135,7 @@ performance = [
 all = [
   "streamlit[auth,charts,snowflake,sql,pdf,performance]",
   # Improved exception traceback formatting:
-  "rich>=11.0.0",
+  "rich>=15.0.0",
 ]
 
 [project.scripts]
